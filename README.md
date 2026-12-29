@@ -27,7 +27,13 @@ python3 scripts/tts.py speak --text-file ../examples/voice-assistant.txt --play
 
 ## 给 Agent 使用
 
-将完整的 [local-matcha-tts](local-matcha-tts/) 目录复制到客户端的技能目录，保持文件夹名称不变。Codex 可使用 `~/.agents/skills/local-matcha-tts/`，Claude Code 可使用 `~/.claude/skills/local-matcha-tts/`。本仓库带有指向源码的项目级软链接。其他客户端见[安装说明](local-matcha-tts/references/platforms.md#skill-installation)。
+将完整的 [local-matcha-tts](local-matcha-tts/) 目录复制到客户端的技能目录，保持文件夹名称不变。Codex 可使用 `~/.agents/skills/local-matcha-tts/`，Claude Code 可使用 `~/.claude/skills/local-matcha-tts/`。其他客户端见[安装说明](local-matcha-tts/references/platforms.md#skill-installation)。
+
+在仓库内开发时，`.agents/skills/local-matcha-tts` 是指向源码的软链接。如果 Git 禁用了软链接，克隆后该入口会变成普通文本文件。上面的 CLI 和直接复制源码目录的安装方式都不受影响。macOS 或 Linux 用户如需项目级入口，可在首次克隆时只为该仓库启用软链接。
+
+```sh
+git clone -c core.symlinks=true https://github.com/fenfenxu/matcha-tts-skill.git
+```
 
 > 用 $local-matcha-tts 朗读下面的文字，保留原文里的英文，生成 WAV 文件。
 >
