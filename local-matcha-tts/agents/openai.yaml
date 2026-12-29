@@ -1,0 +1,14 @@
+interface:
+  display_name: Local Matcha TTS
+  short_description: Fast offline Chinese and English speech, one voice
+  default_prompt: Use $local-matcha-tts to read this text locally, preserving both
+    Chinese and English.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
