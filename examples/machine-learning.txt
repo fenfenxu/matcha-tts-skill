@@ -1,0 +1,5 @@
+昨晚，我问 AI 一个问题。How does a computer learn to recognize a cat?
+如果你给它看过的猫，恰好都坐在沙发上，它会不会把沙发也当成猫？
+这就是做 machine learning 时，一个很有意思的小实验。
+把猫换到草地上，再拍一张空沙发，看看模型怎么回答。
+Now, what do you think it learned?

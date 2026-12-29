@@ -1,0 +1,4 @@
+今天早上，我给 AI 助手发了一段会议录音，问它，Can you turn this meeting into a short podcast?
+它先用 speech recognition 把录音转成文字，再用大语言模型提炼出三个重点。
+正要生成旁白的时候，它突然问我，Who is your audience?
+我想了想，说，讲给今天没来开会的同事听。他们最想知道的，是明天到底要做什么。

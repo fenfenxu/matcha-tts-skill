@@ -28,22 +28,34 @@ On Windows, `~` denotes the user profile (PowerShell: `$HOME`). Grant only requi
 
 ## Commands
 
-Run examples from the skill directory. Windows users may use `py -3.12 scripts/tts.py` in place of `python3 scripts/tts.py`.
+Run examples from the skill directory. On Windows replace `python3` with `py -3.12`. Run setup only after approval for the initial download and non-commercial testing.
 
 ```sh
 python3 scripts/tts.py doctor
 python3 scripts/tts.py setup --accept-noncommercial
-python3 scripts/tts.py speak --text "你好，欢迎体验 local voice assistant。" --output speech.wav
-python3 scripts/tts.py start --threads 4 --idle-timeout 600
+python3 scripts/tts.py config
+python3 scripts/tts.py speak --text "你好，欢迎体验 local voice assistant。"
+python3 scripts/tts.py history --limit 5
+python3 scripts/tts.py speak --cold --text-file passage.txt --output passage.wav
 python3 scripts/tts.py status
-python3 scripts/tts.py speak --text-file passage.txt --output passage.wav
 python3 scripts/tts.py stop
 python3 scripts/tts.py bench --threads 4
 ```
 
-`speak` uses only the compatible bilingual resident service when available; otherwise it runs one-off. If the legacy service is still running, stop it or explicitly choose `--cold`. Use `--cold` to deliberately avoid the service. `--threads` only affects cold synthesis or server creation; stop and restart to change the resident thread count. Use `--overwrite` only when replacing an intended output. `serve` starts the same service in the foreground; Ctrl+C stops it. Idle timeout 0 means explicitly requested indefinite residency. Existing service state is checked by an authenticated health request instead of blindly terminating PIDs. No incoming text is written to server logs. On Windows use PowerShell or CMD to launch the Python CLI; output paths should be quoted when needed. On macOS playback uses afplay, Windows uses winsound, and Linux requires an appropriate local player.
+## Service behavior
 
-Outputs are 16,000 Hz mono PCM WAV. The new checkpoint includes an English phonemization data directory and matching Chinese FST text normalization rules. The text is passed unchanged by default. No automatic start at OS login, no remote transmission, no external API, and no persistent synthesis history. Benchmarking measures this implementation and fixed short sample on the current host; do not generalize the figures to other devices. Peak memory uses sampled RSS, which is approximate.
+- The default `auto` mode starts a worker on the first synthesis request. There is no startup at OS login. Only one worker holds the model per data directory. Concurrent requests queue for synthesis. The 600-second idle timer counts from the last completed request. Health checks leave that timer alone.
+- Run `config --mode cold` for one process per request. `config --mode auto --idle-timeout 300` saves a five-minute timeout. `config --reset` restores defaults. Saving a different timeout or switching to cold retires an incompatible on-demand worker. The next automatic request starts a new one.
+- `speak --mode cold` (alias `--cold`) and `speak --mode auto` override the mode once. Cold requests leave an existing worker alone. If the host forbids local sockets or background processes, use cold mode.
+- `start --threads 4 --idle-timeout 600` explicitly preloads the service. `serve` runs in the foreground. Manual services keep their launch settings until stopped. Use `status` for effective settings and `stop` before changing worker threads. A timeout of 0 disables automatic exit. Only use it on explicit request.
+- The service listens on 127.0.0.1 and authenticates requests with a random token. Keep `resident.json` private. `stop` requests graceful shutdown of the authenticated service. It also works with a legacy Mandarin-only worker. Run commands under the same user with access to the same data directory and loopback interface.
+- Benchmark data is local to the current host and sample. Peak RSS is sampled. CPU percentage is per logical core.
+
+## Storage and history
+
+The data directory contains `models/matcha-icefall-zh-en/`, `models/vocos-16khz-univ.onnx`, `venv/`, a setup marker, and any saved `config.json`. Worker files and logs also live here. Do not share that directory. A clean Apple Silicon install measured about 152 MiB of models and 108 MiB of Python files. Sizes vary by platform and version.
+
+`speak` produces a 16 kHz mono PCM WAV. Without `--output`, it writes a uniquely named file under `outputs/`. `history` lists the newest ten WAVs there by modification time. Files stay until moved or removed. A custom output path writes only that file. No extra transcript, index, or copy of the audio is kept. Specify `--overwrite` to replace an existing file intentionally. Playback uses afplay on macOS, winsound on Windows, or aplay/ffplay on Linux.
 
 ## Pronunciation overrides
 

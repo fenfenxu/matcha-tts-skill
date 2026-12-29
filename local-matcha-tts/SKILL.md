@@ -1,26 +1,30 @@
 ---
 name: local-matcha-tts
-description: Convert Mandarin Chinese, English, and mixed Chinese-English text into speech using a single fixed bilingual voice with fast offline Matcha-TTS (Sherpa-ONNX). Use for local Chinese or English TTS, mixed-language reading of technical terms, acronyms and proper nouns, creating WAV audio, benchmarking inference, or a reusable low-latency local speech service on macOS, Windows or Linux.
+description: Generate Mandarin, English, or mixed Chinese-English speech as local WAV files using a single offline Matcha-TTS voice. Use for reading aloud, narration, checking local setup, managing model residency or saved audio, and benchmarking speech synthesis on macOS, Windows, or Linux.
+license: MIT
 ---
 
 # Local Matcha TTS
 
-Use the bundled Python CLI, `scripts/tts.py`, and its default bilingual checkpoint `matcha-icefall-zh-en`. It supports Apple Silicon (priority), Intel Mac, Windows x64 and Linux where native Sherpa-ONNX wheels are available. Read [platforms and setup](references/platforms.md) for migration, installation, and agent integration.
+Use the bundled `scripts/tts.py` with the bilingual `matcha-icefall-zh-en` model. Run commands from this skill directory or use an absolute script path. Use native 64-bit Python 3.11 or 3.12, preferably arm64 on Apple Silicon. Replace `python3` with `py -3.12` on Windows. For platform paths, installation details and troubleshooting, see [platforms and setup](references/platforms.md).
 
-## Workflow
+## First use
 
-1. Resolve the skill folder and use an absolute script path (or run from that folder). Use native Python 3.11 or 3.12. On Windows substitute `py -3.12` or `python` for `python3`.
-2. Run `python3 scripts/tts.py doctor` to check the exact bilingual model, runtime, and any resident service. This never downloads or starts anything. If `resident_model` indicates the legacy Mandarin-only checkpoint, run `stop` before starting/reusing a resident service. Do not send mixed-language text to the legacy checkpoint. The old cache is preserved.
-3. If the bilingual model or runtime is missing, explain that setup will download the new acoustic model, its matching 16 kHz vocoder and any missing dependencies. Commercial rights for the exact checkpoint and training data have not been verified; use it for non-commercial testing unless separately cleared. Confirm non-commercial use and download authorization, then run `python3 scripts/tts.py setup --accept-noncommercial`. The prior Python installation is reused if compatible.
-4. Generate a WAV from the user's original text:
-   - Preserve all words, spelling, capitalization, punctuation, English acronyms, identifiers and names exactly. Pass the original input to the model; do not translate English, convert it to Chinese phonetic approximations, skip unfamiliar words, expand acronyms, insert spaces, or silently replace terms.
-   - Use UTF-8 input files for arbitrary text: `python3 scripts/tts.py speak --text-file /path/input.txt --output /path/output.wav`.
-   - For a fixed benign mixed-language example: `python3 scripts/tts.py speak --text "你好，欢迎体验 local voice assistant。" --output speech.wav`.
-   - If the user reports a mispronunciation, first test the term as supplied and distinguish a model pronunciation limitation from a text transformation. Only if the user explicitly approves a spoken form, use `--pronunciation-file` with their provided literal JSON term-to-spoken-form mappings. Never create mappings or phonetic substitutions on the user's behalf without permission. See [pronunciation overrides](references/platforms.md#pronunciation-overrides).
-   - Use `--speed 1.0` for normal speech or adjust 0.7–1.4 as requested. Avoid arbitrary user text in shell code. For long documents, split at sentence boundaries into chunks of at most 3,000 characters without changing wording.
-   - For explicit local playback, add `--play`. Do not play automatically if the user only requested a file.
-5. For repeated requests, offer optional model residency: `python3 scripts/tts.py start --threads 4 --idle-timeout 600` after user authorization for a background process. Subsequent `speak` commands reuse only the authenticated bilingual service. It listens on 127.0.0.1 with a random bearer token and exits after 10 minutes idle by default. `status` checks it; `stop` gracefully shuts down either legacy or current service. Do not start it for one-off files. The foreground `serve` command is suitable for an agent managing process lifetime.
-6. For speed or resource measurements, run `python3 scripts/tts.py bench --threads 4` on the target machine. Report initialization, cold and warm synthesis, idle CPU and RSS, sampled peak RSS, RTF and hardware. CPU percent is process-wide; 100% means one fully utilized logical core.
-7. Verify the actual output is a nonempty 16 kHz mono PCM WAV. Return the actual path and report errors honestly. A nonempty file alone does not establish that every word was pronounced correctly; listen or ask the user to verify when pronunciation matters.
+1. Run `python3 scripts/tts.py doctor`. Inspect `model_ready`, `runtime_ready`, `noncommercial_accepted`, `config` and `resident_model`. This check does not download anything or start the service.
+2. If setup is needed, explain the local virtual environment, model download, matching 16 kHz vocoder and storage location. The code license does not establish commercial rights to the checkpoint or training data. Confirm non-commercial testing and download authorization, then run `python3 scripts/tts.py setup --accept-noncommercial`. Check `doctor` again. Reuse a ready installation.
+3. If a legacy Mandarin-only service is running, use `--cold` or stop it before using the bilingual service. Never send mixed-language text to the old checkpoint.
 
-All inference is local; initial setup alone uses the network. No cloud credentials, GPU, or voice cloning is required. The bilingual checkpoint has one fixed voice and uses eSpeak phonemization for English. Unusual names, acronyms and code identifiers may still be imperfect; never claim universal correct pronunciation. The skill produces complete WAVs, not streamed chunks. Remote agents need an authorized local execution bridge to use the user's physical computer. Do not bypass sandbox or execution approvals.
+## Read text
+
+- Preserve wording, spelling, English words, identifiers, acronyms, capitalization and punctuation. Never silently translate, expand, skip, split or phonetically rewrite a term. Some short English words, names and technical terms can sound inaccurate. Only use `--pronunciation-file` with [literal mappings approved by the user](references/platforms.md#pronunciation-overrides).
+- Pass arbitrary text via an existing UTF-8 file or standard input. Keep user text out of shell code. For long documents, split at sentence boundaries into chunks of at most 3,000 characters without changing wording.
+- Run `python3 scripts/tts.py speak --text-file /path/input.txt`. Use `--output /path/output.wav` for a requested destination. Use `--overwrite` only to replace an intended output, and `--play` only for requested playback. Speed defaults to 1.0 and supports 0.7–1.4.
+- Return the actual `output` path. Verify a nonempty 16 kHz mono PCM WAV. When pronunciation matters, listen or ask the user to check it. Technical validation alone cannot establish pronunciation quality.
+- Without a destination, the CLI creates a unique WAV in the local `outputs` folder. Use `python3 scripts/tts.py history --limit 10` to find recent default files. Custom files outside that folder are not indexed. The skill saves no separate transcript or request database.
+
+## Manage local resources
+
+- `auto` is the default. The first request starts a loopback-only worker that exits after 600 idle seconds. Repeated requests reuse the loaded model. Explain this on first use. For one-shot use or environments that prohibit background services, use `speak --cold`. Never bypass execution or network restrictions.
+- Use `config` to read preferences. Use `config --mode cold`, `config --mode auto --idle-timeout 600` or `config --reset` only for a requested persistent change. For a single request, use `speak --mode auto` or `speak --mode cold` without changing preferences. A timeout of 0 disables expiry and should only be set on explicit request.
+- `status` checks a live worker without prolonging its lifetime. `stop` releases it. `start` preloads explicitly and `serve` runs in the foreground. See [service behavior](references/platforms.md#service-behavior).
+- For measurements, run `python3 scripts/tts.py bench --threads 4`. Report hardware, initialization, first and warm inference, real-time factor, idle CPU and RSS, and sampled peak RSS. A CPU reading of 100% means one logical core.

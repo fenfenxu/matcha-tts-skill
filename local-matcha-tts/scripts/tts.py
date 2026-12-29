@@ -35,6 +35,8 @@ MAX_CHARS = 3000
 SAMPLE = "你好，欢迎使用本地语音助手。This is a bilingual voice test，今天学习 Python 和 machine learning。"
 SCRIPT = Path(__file__).resolve()
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
+DEFAULT_CONFIG = {"mode": "auto", "idle_timeout": 600}
+MODES = ("auto", "cold")
 
 
 def home():
@@ -104,6 +106,78 @@ def data_home():
     p = home()
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p
+
+
+def config_file():
+    return home() / "config.json"
+
+
+def output_dir():
+    return home() / "outputs"
+
+
+def history(args):
+    """List saved audio without maintaining a second index of user requests."""
+    if args.limit < 1:
+        raise ValueError("History limit must be positive.")
+    folder = output_dir()
+    files = []
+    for path in folder.glob("*.wav"):
+        if not path.name.startswith(".") and not path.is_symlink() and path.is_file():
+            with contextlib.suppress(FileNotFoundError):
+                info = path.stat()
+                files.append((info.st_mtime_ns, path, info.st_size))
+    files.sort(reverse=True)
+    emit({"output_dir": str(folder), "total": len(files),
+          "items": [{"output": str(path), "bytes": size,
+                     "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ns / 1e9))}
+                    for ns, path, size in files[:args.limit]]})
+
+
+def read_config():
+    try:
+        saved = json.loads(config_file().read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or saved.keys() - DEFAULT_CONFIG.keys():
+            raise ValueError
+        cfg = {**DEFAULT_CONFIG, **saved}
+        if cfg["mode"] not in MODES or type(cfg["idle_timeout"]) is not int or cfg["idle_timeout"] < 0:
+            raise ValueError
+        return cfg
+    except FileNotFoundError:
+        return DEFAULT_CONFIG.copy()
+    except ValueError as exc:
+        raise ValueError(f"Invalid {config_file()}. Run config --reset to restore defaults.") from exc
+
+
+def write_json(path, value):
+    fd, tmp = tempfile.mkstemp(prefix=path.stem + "-", dir=data_home())
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def config(args):
+    changes = {k: getattr(args, k) for k in DEFAULT_CONFIG if getattr(args, k) is not None}
+    if args.reset and changes:
+        raise ValueError("Use --reset on its own.")
+    if args.reset:
+        config_file().unlink(missing_ok=True)
+    cfg = read_config()
+    if changes:
+        cfg.update(changes)
+        write_json(config_file(), cfg)
+    retired = False
+    if changes or args.reset:
+        active, model = resident_info()
+        if (active and model == MODEL and active.get("on_demand")
+                and (cfg["mode"] == "cold" or active.get("idle_timeout") != cfg["idle_timeout"])):
+            shutdown_service(active)
+            retired = True
+    emit({**cfg, "config_file": str(config_file()), "service_stopped": retired})
 
 
 def download(url, target, limit=300_000_000):
@@ -180,7 +254,8 @@ def setup(args):
 
 def ensure_ready():
     if not valid_assets() or not runtime_python().is_file() or not consent_file().is_file():
-        raise RuntimeError("Not configured. Run doctor; complete authorized setup first.")
+        raise RuntimeError("Run doctor to check the local installation. For non-commercial testing, "
+                           "run setup --accept-noncommercial to install dependencies and download the models.")
 
 
 def in_runtime():
@@ -322,6 +397,8 @@ def doctor():
     active, live_model = resident_info()
     emit({"platform": platform.platform(), "architecture": platform.machine(),
           "python": platform.python_version(), "data_dir": str(home()), "model": MODEL, "sample_rate": SAMPLE_RATE,
+          "config": read_config(), "config_file": str(config_file()), "model_dir": str(model_dir()),
+          "output_dir": str(output_dir()),
           "model_ready": valid_assets(), "runtime_ready": valid_runtime(), "noncommercial_accepted": consent_file().is_file(),
           "legacy_model_cached": (home() / "models" / LEGACY_MODEL).is_dir(),
           "resident": active is not None, "resident_model": live_model, "resident_compatible": live_model == MODEL})
@@ -404,9 +481,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def service_lock():
+def service_lock(name="resident.lock", *, wait=False):
     root = data_home()
-    with (root / "resident.lock").open("a+b") as lock:
+    with (root / name).open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0, os.SEEK_END)
@@ -415,7 +492,7 @@ def service_lock():
                 lock.flush()
             lock.seek(0)
             try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
             except OSError as e:
                 raise RuntimeError("A resident service is starting or running.") from e
             try:
@@ -426,7 +503,7 @@ def service_lock():
         else:
             import fcntl
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as e:
                 raise RuntimeError("A resident service is starting or running.") from e
             try:
@@ -442,7 +519,6 @@ def serve(args):
 
 
 def serve_locked(args):
-    root = data_home()
     if current_resident():
         raise RuntimeError("A resident service already exists. Stop it before starting another.")
     engine = Engine(args.threads)
@@ -452,12 +528,9 @@ def serve_locked(args):
         server.token = secrets.token_urlsafe(32)
         server.threads, server.engine = args.threads, engine
         server.last_work, server.finished = time.monotonic(), False
-        state = {"version": 1, "port": server.server_port, "token": server.token, "threads": args.threads}
-        fd, tmp_name = tempfile.mkstemp(prefix="resident-", dir=root)
-        tmp = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp, state_file())
+        state = {"version": 1, "port": server.server_port, "token": server.token,
+                 "threads": args.threads, "idle_timeout": args.idle_timeout, "on_demand": args.on_demand}
+        write_json(state_file(), state)
         log("Resident service ready; loopback only.")
         try:
             while not server.finished:
@@ -474,28 +547,43 @@ def serve_locked(args):
                 state_file().unlink(missing_ok=True)
 
 
-def start(args):
-    ensure_ready()
+def ensure_service(threads, idle_timeout, *, on_demand=False):
     existing = current_resident()
     if existing:
-        emit({"resident": True, "model": MODEL, "already_running": True, "threads": existing.get("threads")})
-        return
+        return existing, False
+    # Other callers may arrive before the first worker finishes warming up.
+    with service_lock("startup.lock", wait=True):
+        existing = current_resident()
+        if existing:
+            return existing, False
+        return launch_service(threads, idle_timeout, on_demand), True
+
+
+def launch_service(threads, idle_timeout, on_demand):
     root = data_home()
     kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS} if os.name == "nt" else {"start_new_session": True}
-    command = [str(runtime_python()), str(SCRIPT), "serve", "--threads", str(args.threads), "--idle-timeout", str(args.idle_timeout)]
+    command = [str(runtime_python()), str(SCRIPT), "serve", "--threads", str(threads), "--idle-timeout", str(idle_timeout)]
+    if on_demand:
+        command.append("--on-demand")
     with (root / "resident.log").open("ab") as logs:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=logs, stderr=logs, **kwargs)
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError("Service failed to start. Check resident.log.")
         active = current_resident()
         if active:
-            emit({"resident": True, "model": MODEL, "threads": active.get("threads"), "idle_timeout": args.idle_timeout})
-            return
+            return active
+        if proc.poll() is not None:
+            raise RuntimeError(f"Service failed to start. Check {root / 'resident.log'} or try speak --cold.")
         time.sleep(0.25)
     proc.terminate()
     raise RuntimeError("Startup timed out; check resident.log.")
+
+
+def start(args):
+    ensure_ready()
+    active, started = ensure_service(args.threads, args.idle_timeout)
+    emit({"resident": True, "model": MODEL, "already_running": not started,
+          "threads": active.get("threads"), "idle_timeout": active.get("idle_timeout")})
 
 
 def stop():
@@ -503,11 +591,15 @@ def stop():
     if not active:
         emit({"resident": False, "already_stopped": True})
         return
+    shutdown_service(active)
+    emit({"resident": False, "stopped": True, "stopped_model": live_model})
+
+
+def shutdown_service(active):
     request(active, "/shutdown", {}, timeout=15)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         if read_state() != active:
-            emit({"resident": False, "stopped": True, "stopped_model": live_model})
             return
         time.sleep(.1)
     raise RuntimeError("Shutdown was requested but not yet confirmed.")
@@ -537,16 +629,22 @@ def speak(args):
     # Pass user text verbatim unless the user explicitly supplied a spoken-form mapping file.
     text, speed = validate_input(text, args.speed)
     text, speed = validate_input(apply_pronunciations(text, args.pronunciation_file), speed)
-    target = Path(args.output).expanduser().resolve()
+    if args.output is None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = output_dir() / f"speech-{stamp}-{secrets.token_hex(4)}.wav"
+    else:
+        target = Path(args.output).expanduser().resolve()
     if target.suffix.lower() != ".wav":
         raise ValueError("Output must have a .wav extension")
     if target.exists() and not args.overwrite:
         raise FileExistsError(f"Output exists: {target}; use --overwrite intentionally.")
-    target.parent.mkdir(parents=True, exist_ok=True)
     ensure_ready()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     begin = time.perf_counter()
-    service = None if args.cold else current_resident()
-    if service:
+    cfg = read_config()
+    started = False
+    if (args.mode or cfg["mode"]) == "auto":
+        service, started = ensure_service(args.threads, cfg["idle_timeout"], on_demand=True)
         audio = request(service, "/speak", {"text": text, "speed": speed})
         mode = "resident"
     else:
@@ -575,7 +673,8 @@ def speak(args):
     finally:
         tmp.unlink(missing_ok=True)
     elapsed = time.perf_counter() - begin
-    emit({"output": str(target), "model": MODEL, "sample_rate": SAMPLE_RATE, "mode": mode, "duration_s": round(duration, 3), "elapsed_s": round(elapsed, 3),
+    emit({"output": str(target), "model": MODEL, "sample_rate": SAMPLE_RATE, "mode": mode,
+          "started": started, "duration_s": round(duration, 3), "elapsed_s": round(elapsed, 3),
           "rtf": round(elapsed / duration, 3)})
     if args.play:
         playback(target)
@@ -639,29 +738,45 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     install = sub.add_parser("setup")
     install.add_argument("--accept-noncommercial", action="store_true")
+    prefs = sub.add_parser("config", help="Show or change local preferences")
+    prefs.add_argument("--mode", choices=MODES, help="auto loads on demand, cold exits after each file")
+    prefs.add_argument("--idle-timeout", type=idle_seconds, metavar="SECONDS",
+                       help="Exit after this many idle seconds (default 600, 0 disables expiry)")
+    prefs.add_argument("--reset", action="store_true", help="Restore built-in defaults")
+    recent = sub.add_parser("history", help="List WAV files in the default output directory, newest first")
+    recent.add_argument("--limit", type=int, default=10, help="Number of files to show (default 10)")
     for cmd in ("doctor", "status", "stop"):
         sub.add_parser(cmd)
     for cmd in ("serve", "start", "bench", "speak"):
         a = sub.add_parser(cmd)
         a.add_argument("--threads", type=thread_count, default=DEFAULT_THREADS)
         if cmd in ("serve", "start"):
-            a.add_argument("--idle-timeout", type=idle_seconds, default=600)
+            a.add_argument("--idle-timeout", type=idle_seconds)
+        if cmd == "serve":
+            a.add_argument("--on-demand", action="store_true", help=argparse.SUPPRESS)
         if cmd == "speak":
             text = a.add_mutually_exclusive_group(required=True)
             text.add_argument("--text")
             text.add_argument("--text-file")
             text.add_argument("--stdin", action="store_true")
-            a.add_argument("--output", "-o", required=True)
+            a.add_argument("--output", "-o", help="WAV path (default: a unique file in the outputs directory)")
             a.add_argument("--speed", type=float, default=1.0)
             a.add_argument("--pronunciation-file", help="Optional user-authorized JSON term-to-spoken-form mapping")
-            a.add_argument("--cold", action="store_true")
+            mode = a.add_mutually_exclusive_group()
+            mode.add_argument("--mode", choices=MODES, help="Override the saved mode for this request")
+            mode.add_argument("--cold", dest="mode", action="store_const", const="cold",
+                              help="Shortcut for --mode cold")
             a.add_argument("--overwrite", action="store_true")
             a.add_argument("--play", action="store_true")
     args = p.parse_args()
+    if args.command in ("start", "serve") and args.idle_timeout is None:
+        args.idle_timeout = read_config()["idle_timeout"]
     if args.command == "status":
         active, live_model = resident_info()
         emit({"resident": bool(active), "model": live_model, "compatible": live_model == MODEL,
-              "threads": active.get("threads") if active else None})
+              "threads": active.get("threads") if active else None,
+              "on_demand": bool(active and active.get("on_demand")),
+              "idle_timeout": active.get("idle_timeout") if active else None})
     elif args.command in ("doctor", "stop"):
         globals()[args.command]()
     else:
