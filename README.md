@@ -1,6 +1,6 @@
 # Matcha TTS Skill
 
-用一个固定音色在本地朗读中文、英文和中英混合文本。首次安装后可以离线合成，无需 API Key 或独立显卡。输出为 16 kHz、16 位、单声道 PCM WAV。
+用一个固定音色在本地朗读中文、英文和中英混合文本。首次安装后可以离线合成，无需 API Key 或独立显卡。每次调用从磁盘加载模型，生成后退出。输出为 16 kHz、16 位、单声道 PCM WAV。
 
 **Local Matcha TTS** is an offline Mandarin and English [Agent Skill](local-matcha-tts/SKILL.md) and Python CLI. It uses [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) with the bilingual [Matcha checkpoint](https://huggingface.co/csukuangfj/matcha-icefall-zh-en). See the [English setup and CLI guide](local-matcha-tts/references/platforms.md).
 
@@ -41,22 +41,18 @@ git clone -c core.symlinks=true https://github.com/fenfenxu/matcha-tts-skill.git
 
 Agent 需要能在目标设备执行 Python 并访问数据目录。仅把技能上传至云端不会在个人电脑安装模型。
 
-## 运行方式
+## 日常使用
 
-| 需求 | 在技能目录中执行 |
-| --- | --- |
-| 查看当前偏好 | `python3 scripts/tts.py config` |
-| 按需常驻，空闲 10 分钟退出（默认） | `python3 scripts/tts.py config --mode auto --idle-timeout 600` |
-| 每次重新加载，用完退出 | `python3 scripts/tts.py config --mode cold` |
-| 仅本次独立合成 | `python3 scripts/tts.py speak --cold --text "你好，AI。"` |
-| 仅本次按需启动或复用服务 | `python3 scripts/tts.py speak --mode auto --text "Hello，世界。"` |
-| 恢复默认设置 | `python3 scripts/tts.py config --reset` |
-| 查看服务或立即退出 | `python3 scripts/tts.py status` 或 `python3 scripts/tts.py stop` |
-| 预加载或测量本机性能 | `python3 scripts/tts.py start` 或 `python3 scripts/tts.py bench --threads 4` |
+模型和 Python 依赖只需安装一次。每次合成独立运行，退出后释放内存，不启动后台服务。
 
-`auto` 首次合成时启动本地进程，只监听 `127.0.0.1`。后续请求共享模型，最后一次合成结束后开始计时。查询状态不会延长常驻时间。超时单位为秒，设为 `0` 时需手动停止。
+```sh
+python3 scripts/tts.py speak --text "你好，AI。Hello, world!"
+python3 scripts/tts.py speak --text-file passage.txt --output passage.wav
+python3 scripts/tts.py history --limit 5
+python3 scripts/tts.py bench --threads 4
+```
 
-切换到 `cold` 或更改超时会关闭不再符合偏好的自动服务。手动启动的服务保留启动参数，调整前请先执行 `stop`。单次覆盖不修改配置，也不会关闭已有服务。禁止后台进程或本机端口的环境可使用 `--cold`。
+从旧版升级时，已有双语模型和音频可以直接复用。旧的模式设置会被忽略。以前的命令如果包含 `--mode` 或 `--cold`，删除这些参数即可。旧版若还有进程在运行，可先用旧版脚本执行 `stop`。
 
 ## 文件和历史
 
@@ -66,13 +62,11 @@ Agent 需要能在目标设备执行 Python 并访问数据目录。仅把技能
 | Windows | `%LOCALAPPDATA%\local-matcha-tts\` |
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/local-matcha-tts/` |
 
-可用环境变量 `MATCHA_TTS_HOME` 指定其他可写的绝对路径。同一用户、同一数据目录下的多份技能共享配置、模型和服务。
+可用环境变量 `MATCHA_TTS_HOME` 指定其他可写的绝对路径。同一用户、同一数据目录下的多份技能共享模型、Python 环境和音频目录。
 
 - `models/` 放声学模型、词典和声码器，`venv/` 放 Python 依赖。Apple Silicon 实测分别约 152 MiB 和 108 MiB，建议首次安装预留 1 GB 磁盘空间。
-- `config.json` 保存手动设置的模式和空闲秒数。未配置时使用内置默认值。
 - `outputs/` 保存默认生成的 WAV，文件名包含时间和随机后缀。`python3 scripts/tts.py history --limit 10` 按修改时间列出最近文件。音频会保留到你移动或删除它。
 - `--output /path/to/file.wav` 只写指定文件。目录外的文件不会出现在历史列表中。不会额外保存原文或建立朗读数据库。
-- `resident.json` 含本机服务的临时访问令牌。不要分享整个数据目录。
 
 ## 测试
 

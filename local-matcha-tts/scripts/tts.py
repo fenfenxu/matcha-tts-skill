@@ -2,7 +2,6 @@
 """Portable local Matcha TTS CLI. No third-party imports until inference."""
 import argparse
 import contextlib
-import hmac
 import io
 import json
 import math
@@ -16,13 +15,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
-import urllib.error
 import urllib.request
 import venv
 import wave
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "matcha-icefall-zh-en"
 LEGACY_MODEL = "matcha-icefall-zh-baker"
@@ -35,8 +31,6 @@ MAX_CHARS = 3000
 SAMPLE = "你好，欢迎使用本地语音助手。This is a bilingual voice test，今天学习 Python 和 machine learning。"
 SCRIPT = Path(__file__).resolve()
 DEFAULT_THREADS = min(4, os.cpu_count() or 1)
-DEFAULT_CONFIG = {"mode": "auto", "idle_timeout": 600}
-MODES = ("auto", "cold")
 
 
 def home():
@@ -58,10 +52,6 @@ def model_dir():
 
 def runtime_python():
     return home() / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-
-
-def state_file():
-    return home() / "resident.json"
 
 
 def emit(obj):
@@ -94,7 +84,7 @@ def valid_runtime():
     py = runtime_python()
     if not py.is_file():
         return False
-    check = ("import re, importlib.metadata as md; import sherpa_onnx, numpy, psutil; "
+    check = ("import re, importlib.metadata as md; import sherpa_onnx, numpy; "
              "assert sherpa_onnx.OfflineTtsMatchaModelConfig; "
              "assert tuple(map(int, re.match(r'[0-9]+[.][0-9]+[.][0-9]+', md.version('sherpa-onnx')).group().split('.'))) "
              f">= {tuple(map(int, MIN_RUNTIME.split('.')))!r}")
@@ -106,10 +96,6 @@ def data_home():
     p = home()
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p
-
-
-def config_file():
-    return home() / "config.json"
 
 
 def output_dir():
@@ -132,52 +118,6 @@ def history(args):
           "items": [{"output": str(path), "bytes": size,
                      "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ns / 1e9))}
                     for ns, path, size in files[:args.limit]]})
-
-
-def read_config():
-    try:
-        saved = json.loads(config_file().read_text(encoding="utf-8"))
-        if not isinstance(saved, dict) or saved.keys() - DEFAULT_CONFIG.keys():
-            raise ValueError
-        cfg = {**DEFAULT_CONFIG, **saved}
-        if cfg["mode"] not in MODES or type(cfg["idle_timeout"]) is not int or cfg["idle_timeout"] < 0:
-            raise ValueError
-        return cfg
-    except FileNotFoundError:
-        return DEFAULT_CONFIG.copy()
-    except ValueError as exc:
-        raise ValueError(f"Invalid {config_file()}. Run config --reset to restore defaults.") from exc
-
-
-def write_json(path, value):
-    fd, tmp = tempfile.mkstemp(prefix=path.stem + "-", dir=data_home())
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(value, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
-
-
-def config(args):
-    changes = {k: getattr(args, k) for k in DEFAULT_CONFIG if getattr(args, k) is not None}
-    if args.reset and changes:
-        raise ValueError("Use --reset on its own.")
-    if args.reset:
-        config_file().unlink(missing_ok=True)
-    cfg = read_config()
-    if changes:
-        cfg.update(changes)
-        write_json(config_file(), cfg)
-    retired = False
-    if changes or args.reset:
-        active, model = resident_info()
-        if (active and model == MODEL and active.get("on_demand")
-                and (cfg["mode"] == "cold" or active.get("idle_timeout") != cfg["idle_timeout"])):
-            shutdown_service(active)
-            retired = True
-    emit({**cfg, "config_file": str(config_file()), "service_stopped": retired})
 
 
 def download(url, target, limit=300_000_000):
@@ -231,7 +171,7 @@ def setup(args):
         venv.EnvBuilder(with_pip=True).create(root / "venv")
         subprocess.run([str(runtime_python()), "-m", "pip", "install",
                         "--disable-pip-version-check", "--only-binary=:all:",
-                        f"sherpa-onnx>={MIN_RUNTIME},<2", "numpy", "psutil"], check=True)
+                        f"sherpa-onnx>={MIN_RUNTIME},<2", "numpy"], check=True)
     if not valid_assets():
         with tempfile.TemporaryDirectory(prefix="download-", dir=root) as work:
             temp = Path(work)
@@ -349,260 +289,13 @@ def wav_duration(data):
         return w.getnframes() / w.getframerate()
 
 
-def read_state():
-    try:
-        p = json.loads(state_file().read_text(encoding="utf-8"))
-        if isinstance(p, dict) and p.get("version") == 1 and type(p.get("port")) is int and 1 <= p["port"] <= 65535 and isinstance(p.get("token"), str):
-            return p
-    except (OSError, ValueError, TypeError):
-        pass
-    return None
-
-
-def request(state, path, payload=None, timeout=120):
-    # Avoid configured HTTP proxies and do not follow redirects away from localhost.
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    req = urllib.request.Request(f"http://127.0.0.1:{state['port']}{path}",
-        headers={"Authorization": "Bearer " + state["token"], "Content-Type": "application/json"},
-        data=None if payload is None else json.dumps(payload).encode("utf-8"))
-    with opener.open(req, timeout=timeout) as response:
-        return response.read()
-
-
-def resident_info():
-    """Discover either supported checkpoint by authenticating its health endpoint."""
-    state = read_state()
-    if state:
-        try:
-            msg = json.loads(request(state, "/health", timeout=2))
-            model = msg.get("model") if isinstance(msg, dict) else None
-            if model in (MODEL, LEGACY_MODEL):
-                return state, model
-        except (OSError, ValueError):
-            pass
-    return None, None
-
-
-def current_resident():
-    state, model = resident_info()
-    if model == LEGACY_MODEL:
-        raise RuntimeError("The old Mandarin-only model is still resident. Run stop before using the bilingual service, or use speak --cold.")
-    return state
-
-
 def doctor():
-    active, live_model = resident_info()
     emit({"platform": platform.platform(), "architecture": platform.machine(),
-          "python": platform.python_version(), "data_dir": str(home()), "model": MODEL, "sample_rate": SAMPLE_RATE,
-          "config": read_config(), "config_file": str(config_file()), "model_dir": str(model_dir()),
-          "output_dir": str(output_dir()),
-          "model_ready": valid_assets(), "runtime_ready": valid_runtime(), "noncommercial_accepted": consent_file().is_file(),
-          "legacy_model_cached": (home() / "models" / LEGACY_MODEL).is_dir(),
-          "resident": active is not None, "resident_model": live_model, "resident_compatible": live_model == MODEL})
-
-
-class SpeechServer(ThreadingHTTPServer):
-    allow_reuse_address = False
-    daemon_threads = False
-    timeout = 0.25
-    def __init__(self, *args):
-        super().__init__(*args)
-        self.synth_lock = threading.Lock()
-        self.activity_lock = threading.Lock()
-        self.active_requests = 0
-    def get_request(self):
-        s, addr = super().get_request()
-        s.settimeout(10)
-        return s, addr
-
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def respond(self, status, data, content_type="application/json"):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def authorized(self):
-        if not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8"),
-                                   ("Bearer " + self.server.token).encode("utf-8")):
-            self.respond(401, b'{"error":"unauthorized"}')
-            return False
-        return True
-
-    def do_GET(self):
-        if not self.authorized():
-            return
-        if self.path == "/health":
-            self.respond(200, json.dumps({"model": MODEL, "sample_rate": SAMPLE_RATE, "threads": self.server.threads}).encode())
-        else:
-            self.respond(404, b'{}')
-
-    def do_POST(self):
-        if not self.authorized():
-            return
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            if not 0 < n <= 100_000 or self.headers.get_content_type() != "application/json":
-                raise ValueError("invalid request")
-            payload = json.loads(self.rfile.read(n))
-            if self.path == "/shutdown":
-                self.server.finished = True
-                self.respond(200, b'{"stopping":true}')
-            elif self.path == "/speak":
-                text, speed = validate_input(payload.get("text"), payload.get("speed", 1.0))
-                with self.server.activity_lock:
-                    self.server.active_requests += 1
-                    self.server.last_work = time.monotonic()
-                try:
-                    with self.server.synth_lock:
-                        audio, _ = self.server.engine.synth(text, speed)
-                    self.respond(200, audio, "audio/wav")
-                finally:
-                    with self.server.activity_lock:
-                        self.server.active_requests -= 1
-                        self.server.last_work = time.monotonic()
-            else:
-                self.respond(404, b'{}')
-        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
-            self.respond(400, b'{"error":"invalid input"}')
-        except Exception as exc:
-            log("Resident request failed: " + type(exc).__name__)
-            with contextlib.suppress(OSError):
-                self.respond(500, b'{"error":"synthesis failed"}')
-
-
-@contextlib.contextmanager
-def service_lock(name="resident.lock", *, wait=False):
-    root = data_home()
-    with (root / name).open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-            lock.seek(0, os.SEEK_END)
-            if lock.tell() == 0:
-                lock.write(b"0")
-                lock.flush()
-            lock.seek(0)
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
-            except OSError as e:
-                raise RuntimeError("A resident service is starting or running.") from e
-            try:
-                yield
-            finally:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as e:
-                raise RuntimeError("A resident service is starting or running.") from e
-            try:
-                yield
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-
-
-def serve(args):
-    dispatch_runtime()
-    with service_lock():
-        serve_locked(args)
-
-
-def serve_locked(args):
-    if current_resident():
-        raise RuntimeError("A resident service already exists. Stop it before starting another.")
-    engine = Engine(args.threads)
-    # Warm up once before publishing the service, so the first real request avoids warm-up overhead.
-    engine.synth("你好，hello。", 1.0)
-    with SpeechServer(("127.0.0.1", 0), Handler) as server:
-        server.token = secrets.token_urlsafe(32)
-        server.threads, server.engine = args.threads, engine
-        server.last_work, server.finished = time.monotonic(), False
-        state = {"version": 1, "port": server.server_port, "token": server.token,
-                 "threads": args.threads, "idle_timeout": args.idle_timeout, "on_demand": args.on_demand}
-        write_json(state_file(), state)
-        log("Resident service ready; loopback only.")
-        try:
-            while not server.finished:
-                with server.activity_lock:
-                    idle = not server.active_requests and time.monotonic() - server.last_work
-                if args.idle_timeout and idle >= args.idle_timeout:
-                    break
-                server.handle_request()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()  # Wait for active requests before clearing published state.
-            if read_state() == state:
-                state_file().unlink(missing_ok=True)
-
-
-def ensure_service(threads, idle_timeout, *, on_demand=False):
-    existing = current_resident()
-    if existing:
-        return existing, False
-    # Other callers may arrive before the first worker finishes warming up.
-    with service_lock("startup.lock", wait=True):
-        existing = current_resident()
-        if existing:
-            return existing, False
-        return launch_service(threads, idle_timeout, on_demand), True
-
-
-def launch_service(threads, idle_timeout, on_demand):
-    root = data_home()
-    kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS} if os.name == "nt" else {"start_new_session": True}
-    command = [str(runtime_python()), str(SCRIPT), "serve", "--threads", str(threads), "--idle-timeout", str(idle_timeout)]
-    if on_demand:
-        command.append("--on-demand")
-    with (root / "resident.log").open("ab") as logs:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=logs, stderr=logs, **kwargs)
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        active = current_resident()
-        if active:
-            return active
-        if proc.poll() is not None:
-            raise RuntimeError(f"Service failed to start. Check {root / 'resident.log'} or try speak --cold.")
-        time.sleep(0.25)
-    proc.terminate()
-    raise RuntimeError("Startup timed out; check resident.log.")
-
-
-def start(args):
-    ensure_ready()
-    active, started = ensure_service(args.threads, args.idle_timeout)
-    emit({"resident": True, "model": MODEL, "already_running": not started,
-          "threads": active.get("threads"), "idle_timeout": active.get("idle_timeout")})
-
-
-def stop():
-    active, live_model = resident_info()
-    if not active:
-        emit({"resident": False, "already_stopped": True})
-        return
-    shutdown_service(active)
-    emit({"resident": False, "stopped": True, "stopped_model": live_model})
-
-
-def shutdown_service(active):
-    request(active, "/shutdown", {}, timeout=15)
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        if read_state() != active:
-            return
-        time.sleep(.1)
-    raise RuntimeError("Shutdown was requested but not yet confirmed.")
+          "python": platform.python_version(), "data_dir": str(home()), "model": MODEL,
+          "sample_rate": SAMPLE_RATE, "model_dir": str(model_dir()), "output_dir": str(output_dir()),
+          "model_ready": valid_assets(), "runtime_ready": valid_runtime(),
+          "noncommercial_accepted": consent_file().is_file(),
+          "legacy_model_cached": (home() / "models" / LEGACY_MODEL).is_dir()})
 
 
 def playback(path):
@@ -620,6 +313,7 @@ def playback(path):
 
 
 def speak(args):
+    dispatch_runtime()
     if args.text_file:
         text = Path(args.text_file).read_text(encoding="utf-8-sig")
     elif args.stdin:
@@ -638,29 +332,9 @@ def speak(args):
         raise ValueError("Output must have a .wav extension")
     if target.exists() and not args.overwrite:
         raise FileExistsError(f"Output exists: {target}; use --overwrite intentionally.")
-    ensure_ready()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     begin = time.perf_counter()
-    cfg = read_config()
-    started = False
-    if (args.mode or cfg["mode"]) == "auto":
-        service, started = ensure_service(args.threads, cfg["idle_timeout"], on_demand=True)
-        audio = request(service, "/speak", {"text": text, "speed": speed})
-        mode = "resident"
-    else:
-        if not in_runtime():
-            # Forward only normalized text as a UTF-8 file, including input obtained from stdin.
-            with tempfile.TemporaryDirectory(prefix="matcha-input-") as wd:
-                p = Path(wd) / "input.txt"
-                p.write_text(text, encoding="utf-8")
-                cmd = [str(runtime_python()), str(SCRIPT), "speak", "--cold", "--text-file", str(p),
-                       "--output", str(target), "--speed", str(speed), "--threads", str(args.threads)]
-                if args.overwrite: cmd.append("--overwrite")
-                if args.play: cmd.append("--play")
-                raise SystemExit(subprocess.run(cmd).returncode)
-        engine = Engine(args.threads)
-        audio, _ = engine.synth(text, speed)
-        mode = "cold"
+    audio, _ = Engine(args.threads).synth(text, speed)
     duration = wav_duration(audio)
     fd, tmp_name = tempfile.mkstemp(prefix=".matcha-", suffix=".wav", dir=target.parent)
     tmp = Path(tmp_name)
@@ -673,8 +347,8 @@ def speak(args):
     finally:
         tmp.unlink(missing_ok=True)
     elapsed = time.perf_counter() - begin
-    emit({"output": str(target), "model": MODEL, "sample_rate": SAMPLE_RATE, "mode": mode,
-          "started": started, "duration_s": round(duration, 3), "elapsed_s": round(elapsed, 3),
+    emit({"output": str(target), "model": MODEL, "sample_rate": SAMPLE_RATE,
+          "duration_s": round(duration, 3), "elapsed_s": round(elapsed, 3),
           "rtf": round(elapsed / duration, 3)})
     if args.play:
         playback(target)
@@ -682,43 +356,15 @@ def speak(args):
 
 def bench(args):
     dispatch_runtime()
-    import psutil
-    process = psutil.Process()
     begin = time.perf_counter()
     engine = Engine(args.threads)
     load = time.perf_counter() - begin
-    cold, cold_s = engine.synth(SAMPLE, 1.0)
-    # Settled idle, not the session startup spin-up period.
-    time.sleep(.75)
-    process.cpu_percent(None)
-    idle_cpu = process.cpu_percent(1.0)
-    idle_rss = process.memory_info().rss
-    peak = [idle_rss]
-    ended = threading.Event()
-    def monitor():
-        while not ended.wait(.01):
-            peak[0] = max(peak[0], process.memory_info().rss)
-    thread = threading.Thread(target=monitor, daemon=True)
-    thread.start()
-    c0 = process.cpu_times()
-    start_t = time.perf_counter()
-    try:
-        warm, warm_s = engine.synth(SAMPLE, 1.0)
-    finally:
-        ended.set()
-        thread.join()
-    elapsed = time.perf_counter() - start_t
-    c1 = process.cpu_times()
-    peak[0] = max(peak[0], process.memory_info().rss)
-    duration = wav_duration(warm)
-    emit({"platform": platform.platform(), "machine": platform.machine(), "model": MODEL, "sample_rate": SAMPLE_RATE,
-        "logical_cores": os.cpu_count(),
-        "threads": args.threads, "load_s": round(load, 3), "first_synth_s": round(cold_s, 3),
-        "first_audio_s": round(wav_duration(cold), 3), "warm_synth_s": round(warm_s, 3),
-        "warm_audio_s": round(duration, 3), "warm_rtf": round(warm_s/duration, 3),
-        "idle_rss_mib": round(idle_rss / 2**20, 1), "warm_peak_sampled_rss_mib": round(peak[0] / 2**20, 1),
-        "idle_cpu_percent": round(idle_cpu, 1),
-        "warm_cpu_percent_one_core_100": round(100 * ((c1.user+c1.system)-(c0.user+c0.system))/max(elapsed, .001), 1)})
+    audio, synth = engine.synth(SAMPLE, 1.0)
+    duration = wav_duration(audio)
+    emit({"platform": platform.platform(), "machine": platform.machine(), "model": MODEL,
+          "sample_rate": SAMPLE_RATE, "threads": args.threads, "load_s": round(load, 3),
+          "synth_s": round(synth, 3), "duration_s": round(duration, 3),
+          "elapsed_s": round(load + synth, 3), "rtf": round((load + synth) / duration, 3)})
 
 
 def thread_count(value):
@@ -727,60 +373,32 @@ def thread_count(value):
     return value
 
 
-def idle_seconds(value):
-    value = int(value)
-    if value < 0: raise argparse.ArgumentTypeError("idle timeout must be >= 0")
-    return value
-
-
 def main():
-    p = argparse.ArgumentParser(description="Offline bilingual Mandarin-English Matcha TTS")
-    sub = p.add_subparsers(dest="command", required=True)
-    install = sub.add_parser("setup")
+    parser = argparse.ArgumentParser(description="Offline bilingual Mandarin-English Matcha TTS")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", help="Check the local runtime and model files")
+    install = sub.add_parser("setup", help="Install dependencies and download the bilingual model")
     install.add_argument("--accept-noncommercial", action="store_true")
-    prefs = sub.add_parser("config", help="Show or change local preferences")
-    prefs.add_argument("--mode", choices=MODES, help="auto loads on demand, cold exits after each file")
-    prefs.add_argument("--idle-timeout", type=idle_seconds, metavar="SECONDS",
-                       help="Exit after this many idle seconds (default 600, 0 disables expiry)")
-    prefs.add_argument("--reset", action="store_true", help="Restore built-in defaults")
-    recent = sub.add_parser("history", help="List WAV files in the default output directory, newest first")
+    recent = sub.add_parser("history", help="List recent WAV files in the default output directory")
     recent.add_argument("--limit", type=int, default=10, help="Number of files to show (default 10)")
-    for cmd in ("doctor", "status", "stop"):
-        sub.add_parser(cmd)
-    for cmd in ("serve", "start", "bench", "speak"):
-        a = sub.add_parser(cmd)
-        a.add_argument("--threads", type=thread_count, default=DEFAULT_THREADS)
-        if cmd in ("serve", "start"):
-            a.add_argument("--idle-timeout", type=idle_seconds)
-        if cmd == "serve":
-            a.add_argument("--on-demand", action="store_true", help=argparse.SUPPRESS)
-        if cmd == "speak":
-            text = a.add_mutually_exclusive_group(required=True)
-            text.add_argument("--text")
-            text.add_argument("--text-file")
-            text.add_argument("--stdin", action="store_true")
-            a.add_argument("--output", "-o", help="WAV path (default: a unique file in the outputs directory)")
-            a.add_argument("--speed", type=float, default=1.0)
-            a.add_argument("--pronunciation-file", help="Optional user-authorized JSON term-to-spoken-form mapping")
-            mode = a.add_mutually_exclusive_group()
-            mode.add_argument("--mode", choices=MODES, help="Override the saved mode for this request")
-            mode.add_argument("--cold", dest="mode", action="store_const", const="cold",
-                              help="Shortcut for --mode cold")
-            a.add_argument("--overwrite", action="store_true")
-            a.add_argument("--play", action="store_true")
-    args = p.parse_args()
-    if args.command in ("start", "serve") and args.idle_timeout is None:
-        args.idle_timeout = read_config()["idle_timeout"]
-    if args.command == "status":
-        active, live_model = resident_info()
-        emit({"resident": bool(active), "model": live_model, "compatible": live_model == MODEL,
-              "threads": active.get("threads") if active else None,
-              "on_demand": bool(active and active.get("on_demand")),
-              "idle_timeout": active.get("idle_timeout") if active else None})
-    elif args.command in ("doctor", "stop"):
-        globals()[args.command]()
+    benchmark = sub.add_parser("bench", help="Time model loading and one sample synthesis")
+    speech = sub.add_parser("speak", help="Generate a WAV file and exit")
+    for command in (speech, benchmark):
+        command.add_argument("--threads", type=thread_count, default=DEFAULT_THREADS)
+    text = speech.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text")
+    text.add_argument("--text-file")
+    text.add_argument("--stdin", action="store_true")
+    speech.add_argument("--output", "-o", help="WAV path (default: a unique file in the outputs directory)")
+    speech.add_argument("--speed", type=float, default=1.0)
+    speech.add_argument("--pronunciation-file", help="Optional user-authorized JSON pronunciation mapping")
+    speech.add_argument("--overwrite", action="store_true")
+    speech.add_argument("--play", action="store_true")
+    args = parser.parse_args()
+    if args.command == "doctor":
+        doctor()
     else:
-        globals()[args.command](args)
+        {"setup": setup, "history": history, "bench": bench, "speak": speak}[args.command](args)
 
 
 if __name__ == "__main__":
